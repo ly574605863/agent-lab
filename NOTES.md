@@ -54,3 +54,24 @@ python stage-b/death_demo.py            # 全部
 python stage-b/death_demo.py --demo 1   # 单条
 python stage-b/test_death_demo.py       # 8 个回归测试
 ```
+
+---
+
+## 2026-12-28 · 接真实 DeepSeek（阿里云百炼 OpenAI 兼容模式）
+
+### 改了什么
+- `stage_b_react.py`：
+  - 新增 `load_dotenv()`（纯手写，不依赖 python-dotenv），自动读 `agent-lab/.env`
+  - 新增 `_serialize_messages()`：把内部 dataclass 消息还原成 OpenAI 四段式 `user -> assistant(tool_calls) -> tool(tool_call_id) -> assistant` —— **原来直接过滤掉 tool/assistant.tool_calls 的写法，mock 能跑，真 API 必报错**
+  - 新增 `_json()` 把工具参数序列化为 arguments 字符串
+  - `_make_openai_llm()` 支持 DEEPSEEK_API_KEY / OPENAI_API_KEY / DASHSCOPE_API_KEY，base_url 默认阿里云百炼，模型默认 `deepseek-v4.1-flash-1214`
+  - 工具补 `parameters()` JSON Schema（原来给模型的参数 schema 是空对象 `{}`，模型不知道要传 expression/query）
+  - `main()` 加 `--model` 参数，打印当前模型
+- 新增 `.env.example`（提交用）与 `.env`（本地，已 gitignore）
+- 新增 `check_deepseek.py`：一条命令自检 Key 是否连通并打印一次最小对话
+
+### 踩坑点（重要）
+**mock 能跑、真 API 报错的第一大坑：消息格式。** 内部 `messages` 里 assistant 的 tool_calls 是 `ToolCall` dataclass、tool 消息带 `tool_call_id`，直接扔给 OpenAI 兼容 API 会因字段不认识而 400。必须序列化成 `{"role":"assistant","tool_calls":[{"id","type":"function","function":{"name","arguments"}}]}` 与 `{"role":"tool","tool_call_id":...,"content":...}`。这也是给「框架为什么存在」补的一个活证据。
+
+### 待办
+- 用户在 `.env` 填真实 Key 后：`python check_deepseek.py` → 再 `python stage-b/stage_b_react.py --task "北京今天天气怎么样"` 实测真模型走完循环。

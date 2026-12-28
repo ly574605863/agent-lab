@@ -13,9 +13,14 @@
 运行（用 mock 模型，无需 API Key）：
     python stage_b_react.py --mock
 
-运行（接真实模型）：
-    export OPENAI_API_KEY=...   # 或 OPENAI_BASE_URL 指向本地模型
-    python stage_b_react.py --task "北京今天天气怎么样"
+运行（接 DeepSeek / 任意 OpenAI 兼容 API）：
+    1) 复制 .env.example 为 .env，填入 API Key（.env 已在 .gitignore 里，不会提交）
+    2) python stage_b_react.py --task "北京今天天气怎么样" --model deepseek-v4.1-flash-1214
+
+    也可以用环境变量：
+    export DEEPSEEK_API_KEY=...            # 或 OPENAI_API_KEY
+    export DEEPSEEK_BASE_URL=https://...   # 可选，默认阿里云百炼地址
+    export DEEPSEEK_MODEL=deepseek-v4.1-flash-1214
 
 运行单元测试：
     python -m pytest stage-b/ -q   （或 python stage-b/test_react.py）
@@ -25,7 +30,36 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 from typing import Any, Protocol
+
+
+# ---------------------------------------------------------------------------
+# 极简 .env 加载：不依赖 python-dotenv，读到赋值就写进 os.environ
+# ---------------------------------------------------------------------------
+
+def load_dotenv(path: str | None = None) -> None:
+    """从项目根目录的 .env 读取 KEY=VALUE；已存在的环境变量优先，不覆盖。"""
+    if path is None:
+        # stage-b/stage_b_react.py -> agent-lab/.env
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(os.path.dirname(here), ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+load_dotenv()
+
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +102,15 @@ class CalculatorTool:
     name = "calculator"
     description = "计算一个数学表达式，例如 3 + 4 * 2"
 
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "expression": {"type": "string", "description": "要计算的数学表达式，只含数字和 + - * / ( ) . %"},
+            },
+            "required": ["expression"],
+        }
+
     def run(self, expression: str) -> str:
         # 用安全的白名单方式计算，避免 eval 任意代码
         allowed = set("0123456789+-*/().% ")
@@ -85,6 +128,15 @@ class SearchTool:
         "上海": "上海今天多云，气温 8~18 摄氏度。",
         "深圳": "深圳今天小雨，气温 16~24 摄氏度。",
     }
+
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词，例如「北京」或「天气」"},
+            },
+            "required": ["query"],
+        }
 
     def run(self, query: str) -> str:
         for key, text in self._DATA.items():
@@ -213,33 +265,103 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", default="北京今天天气怎么样")
     parser.add_argument("--mock", action="store_true", help="用内置 mock 模型，无需 API Key")
+    parser.add_argument("--model", default=None, help="覆盖模型名，例如 deepseek-v4.1-flash-1214")
     args = parser.parse_args()
+
+    if args.model:
+        os.environ["DEEPSEEK_MODEL"] = args.model
 
     tools: list[Tool] = [SearchTool(), CalculatorTool()]
     llm: LLM = MockLLM() if args.mock else _make_openai_llm()
 
-    if not args.mock and not _make_openai_llm():
-        print("未配置 OPENAI_API_KEY，且未指定 --mock。使用 --mock 可离线验证循环逻辑。")
+    if not args.mock and llm is None:
+        print("未配置 API Key（可用 DEEPSEEK_API_KEY / OPENAI_API_KEY 环境变量，或写进 agent-lab/.env）。")
+        print("也可以加 --mock 离线验证循环逻辑。")
         return
 
+    print(f"模型：{llm}")
     trajectory = run_agent(llm, args.task, tools)
     print(render_trajectory(trajectory))
     print("\n--- 完整消息数：", len(trajectory))
 
 
-def _make_openai_llm() -> LLM | None:
-    """接真实 OpenAI 兼容 API。返回 None 表示未配置。"""
-    try:
-        import os
+# 默认接阿里云百炼（DashScope）OpenAI 兼容模式，可换任意兼容端点
+DEFAULT_BASE_URL = "https://ws-sc9rabnh0vdtfr1g.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
 
+
+def _serialize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把内部消息格式转成 OpenAI 兼容格式。
+
+    关键：内部存的是 dataclass 形态（assistant 带 ToolCall / tool 带 tool_call_id），
+    直接丢给真实 API 会报错 —— 必须还原成 OpenAI 认识的四段式：
+        user -> assistant(tool_calls) -> tool(tool_call_id) -> assistant
+
+    这是「mock 能跑、真 API 报错」最容易踩的一脚。
+    """
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m["role"]
+        if role in ("system", "user"):
+            out.append({"role": role, "content": str(m.get("content", ""))})
+        elif role == "assistant":
+            calls = m.get("tool_calls") or []
+            if calls:
+                out.append({
+                    "role": "assistant",
+                    "content": str(m.get("content", "") or ""),
+                    "tool_calls": [
+                        {
+                            "id": c.id,
+                            "type": "function",
+                            "function": {"name": c.name, "arguments": _json(c.args)},
+                        }
+                        for c in calls
+                    ],
+                })
+            else:
+                out.append({"role": "assistant", "content": str(m.get("content", ""))})
+        elif role == "tool":
+            out.append({
+                "role": "tool",
+                "tool_call_id": m.get("tool_call_id", ""),
+                "content": str(m.get("content", "")),
+            })
+    return out
+
+
+def _json(obj: Any) -> str:
+    import json
+    try:
+        return json.dumps(obj, ensure_ascii=False)
+    except TypeError:
+        return "{}"
+
+
+def _make_openai_llm() -> LLM | None:
+    """接真实 OpenAI 兼容 API。返回 None 表示未配置或依赖缺失。"""
+    try:
         from openai import OpenAI
     except ImportError:
         return None
-    key = os.environ.get("OPENAI_API_KEY")
-    base = os.environ.get("OPENAI_BASE_URL")
+    key = (
+        os.environ.get("DEEPSEEK_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("DASHSCOPE_API_KEY")
+    )
     if not key:
         return None
-    client = OpenAI(api_key=key, base_url=base or None)
+    base = (
+        os.environ.get("DEEPSEEK_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or DEFAULT_BASE_URL
+    )
+    model = (
+        os.environ.get("DEEPSEEK_MODEL")
+        or os.environ.get("OPENAI_MODEL")
+        or DEFAULT_MODEL
+    )
+    client = OpenAI(api_key=key, base_url=base, timeout=60)
 
     class OpenAILLM:
         def respond(self, messages: list[dict[str, Any]], tools: list[Tool]) -> ModelResponse:
@@ -249,15 +371,16 @@ def _make_openai_llm() -> LLM | None:
                     "function": {
                         "name": t.name,
                         "description": t.description,
-                        "parameters": {"type": "object", "properties": {}, "required": []},
+                        "parameters": t.parameters() if hasattr(t, "parameters") else {"type": "object", "properties": {}, "required": []},
                     },
                 }
                 for t in tools
             ]
             resp = client.chat.completions.create(
-                model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                messages=[{"role": m["role"], "content": m.get("content", "")} for m in messages if m["role"] in ("system", "user", "assistant")],
+                model=model,
+                messages=_serialize_messages(messages),
                 tools=tool_schemas or None,
+                temperature=0,
             )
             choice = resp.choices[0].message
             calls = [
@@ -265,6 +388,9 @@ def _make_openai_llm() -> LLM | None:
                 for tc in (choice.tool_calls or [])
             ]
             return ModelResponse(content=choice.content or "", tool_calls=calls)
+
+        def __repr__(self) -> str:
+            return f"OpenAICompatibleLLM(model={model!r}, base_url={base!r})"
 
     return OpenAILLM()
 
